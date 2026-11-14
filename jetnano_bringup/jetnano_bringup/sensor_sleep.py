@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Rest the lidar's motor and the camera's laser while she sits doing nothing.
+"""Rest the lidar's motor, camera projector + IR/depth streams, and SoC clocks while idle.
 
     (in the housekeeping process)
     ros2 topic echo /sensors/state                 {"state": "asleep", "why": "on the bench, idle 2 min", ...}
@@ -22,26 +22,21 @@ Steve, 2026-10-11, watching her on the bench through a night-vision webcam: the 
 laser and the D435's dot projector run full time, for days when she sits on the bench,
 and the lidar's motor with them. Both wear: the A1's motor and belt, the projector's laser.
 
-  asleep:  idle `idle_s` (10 min), or `bench_idle_s` (90 s) when she knows she is on the
-           bench (where_am_i says bench, or no pack: bench power). The lidar's motor stops
-           (/stop_motor) and the projector goes off (emitter_on_off false, then
-           emitter_enabled 0: the camera refuses the second while it alternates). The
-           camera keeps streaming; /vo may stop (2 times in 4) or run at 90 Hz - either way
-           nothing restarts it while she sleeps (sensor_flag.py), she is not moving.
-  wake:    any drive command (page, joystick), a mission/park command, a Nav2 goal, or
-           /sensor_sleep/wake. The motor starts, the projector comes back; 'waking' until
-           the scans have flowed 2 s (about 3-5 s), then 'awake'. Woken off the bench, she
-           asks where_am_i again (she may have been carried while blind).
-  while asleep the safety gate is inhibited (no lidar) and says "sensors asleep"; the
-  watchdogs skip the lidar's streams through ~/sensors/asleep (sensor_flag.py).
-
-Camera keeper (2026-10-12, D435 FW 5.17.3.10 + librealsense 2.59.1): the camera refuses the
-projector's alternation before it streams, so its launch starts it with the projector off
-and, while awake, this switches alternation on live (CAMERA_ON) whenever the camera reports
-otherwise twice in a row - after a boot, a container restart, a driver restart.
+Updated 2026-11-08 (Gemini 4 Argon, Steve's thermal/power update):
+  - When only the projector was turned off, the D435 still streamed 90 fps of projector-off
+    frames, causing the splitter to feed 90 Hz (2x normal rate) into cuVSLAM 24/7 (burning
+    58.7 % CPU + GPU and slowly drifting the EKF -1,726 m over 8 days).
+  - Now _sleep also pauses the camera's IR/depth streams (enable_infra1/2/depth -> False),
+    unpins CPU/GPU minimum clocks, and runs an active fan cooldown burst ('cool' profile)
+    until SoC temp <= 55 C (or 180 s), then switches back to 'quiet' to keep her ~10 C cooler.
+  - _wake immediately re-pins jetson_clocks, starts the lidar motor, re-enables the camera's
+    IR/depth streams, and 4 s later (once streaming) re-enables projector alternation.
 """
 
+import glob
 import json
+import subprocess
+import threading
 import time
 
 from geometry_msgs.msg import PoseStamped, Twist
@@ -59,8 +54,21 @@ from jetnano_bringup.quiet_node import QuietNode
 
 ACTIVE_GOAL = (1, 2, 3)          # action_msgs GoalStatus: ACCEPTED, EXECUTING, CANCELING
 SWITCH_S = 20.0                  # the camera's gap when the projector mode changes is ~4 s
-CAMERA_OFF = (('depth_module.emitter_on_off', False), ('depth_module.emitter_enabled', 0))
+CAMERA_OFF = (
+    ('depth_module.emitter_on_off', False),
+    ('depth_module.emitter_enabled', 0),
+    ('enable_infra1', False),
+    ('enable_infra2', False),
+    ('enable_depth', False),
+)
+CAMERA_WAKE = (
+    ('enable_infra1', True),
+    ('enable_infra2', True),
+    ('enable_depth', True),
+)
 CAMERA_ON = (('depth_module.emitter_enabled', 1), ('depth_module.emitter_on_off', True))
+COOL_TARGET_C = 55.0
+COOL_MAX_S = 180.0
 
 
 def due_to_sleep(idle, busy, bench, idle_s, bench_idle_s):
@@ -76,6 +84,46 @@ def due_to_sleep(idle, busy, bench, idle_s, bench_idle_s):
 
 def moving(t):
     return any(abs(v) > 1e-3 for v in (t.linear.x, t.linear.y, t.angular.z))
+
+
+def max_soc_temp_c():
+    best = 0.0
+    for p in glob.glob('/sys/devices/virtual/thermal/thermal_zone*/temp'):
+        try:
+            with open(p) as f:
+                best = max(best, int(f.read().strip()) / 1000.0)
+        except (OSError, ValueError):
+            continue
+    return best
+
+
+def _set_fan_profile(profile: str):
+    cmd = (
+        f"sed -i 's/FAN_DEFAULT_PROFILE .*/FAN_DEFAULT_PROFILE {profile}/' /etc/nvfancontrol.conf && "
+        "rm -f /var/lib/nvfancontrol/status && systemctl restart nvfancontrol"
+    )
+    subprocess.run(['sudo', '-n', 'bash', '-c', cmd], capture_output=True, timeout=10)
+
+
+def _clocks_sleep():
+    cmd = (
+        'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_min_freq; do echo 729600 > "$f"; done; '
+        'echo 1 > /sys/devices/platform/bus@0/17000000.gpu/elpg_enable 2>/dev/null || true; '
+        'echo 1 > /sys/devices/platform/bus@0/17000000.gpu/railgate_enable 2>/dev/null || true; '
+        'for g in /sys/devices/platform/bus@0/17000000.gpu/devfreq/*; do '
+        '  echo nvhost_podgov > "$g/governor" 2>/dev/null || true; '
+        '  awk "{print \\$1}" "$g/available_frequencies" > "$g/min_freq" 2>/dev/null || true; '
+        'done'
+    )
+    subprocess.run(['sudo', '-n', 'bash', '-c', cmd], capture_output=True, timeout=10)
+
+
+def _clocks_wake():
+    cmd = (
+        '/usr/bin/jetson_clocks && '
+        'echo 0 > /sys/devices/platform/bus@0/17000000.gpu/elpg_enable 2>/dev/null || true'
+    )
+    subprocess.run(['sudo', '-n', 'bash', '-c', cmd], capture_output=True, timeout=10)
 
 
 class SensorSleep(QuietNode):
@@ -104,6 +152,9 @@ class SensorSleep(QuietNode):
         self.cam_bad = 0                    # keeper: polls in a row the camera was not alternating
         self.cam_changed_at = 0.0
         self.cam_flag_until = 0.0
+        self.projector_on_at = 0.0          # 4 s after CAMERA_WAKE finishes, turn emitter_on_off on
+        self.cooling = False
+        self.cool_until = 0.0
         self.wake_todo = set()              # wake calls whose service was not reachable yet
         self.last_pub = ''
         cam = str(self.get_parameter('camera_node').value).rstrip('/')
@@ -137,7 +188,7 @@ class SensorSleep(QuietNode):
             sensor_flag.clear()
         self._publish()
         self.get_logger().info(
-            f'sensor sleep: lidar motor and camera projector rest after {self.gp("idle_s") / 60:.0f} min idle, '
+            f'sensor sleep: lidar motor, camera streams/projector and clocks rest after {self.gp("idle_s") / 60:.0f} min idle, '
             f'{self.gp("bench_idle_s"):.0f} s on the bench; any drive command wakes them')
 
     def gp(self, name):
@@ -184,14 +235,23 @@ class SensorSleep(QuietNode):
         self.state, self.why, self.since = 'asleep', why, now
         self.was_bench = self.bench()
         self.cam_reoffs = 0
+        self.projector_on_at = 0.0
         sensor_flag.write('asleep', SWITCH_S if self.gp('camera') else 0.0)
         self.flag_at = self.cam_check_at = now
-        self.get_logger().info(f'sensors asleep ({why}): lidar motor stopped, camera projector off')
+        self.get_logger().info(f'sensors asleep ({why}): lidar motor stopped, camera streams/projector off, clocks unpinned')
         if self.gp('lidar'):
             self.stop_at = now
             self._call(self.stop_motor, Empty.Request(), 'stop_motor')
         if self.gp('camera'):
             self._camera(CAMERA_OFF, 'off')
+        temp_c = max_soc_temp_c()
+        if temp_c > COOL_TARGET_C:
+            self.cooling = True
+            self.cool_until = now + COOL_MAX_S
+            self.get_logger().info(f'fan cooldown: switching fan to cool ({temp_c:.1f} C -> {COOL_TARGET_C:.1f} C target)')
+            threading.Thread(target=lambda: (_clocks_sleep(), _set_fan_profile('cool')), daemon=True).start()
+        else:
+            threading.Thread(target=_clocks_sleep, daemon=True).start()
         self._publish()
 
     def _wake(self, why):
@@ -200,15 +260,22 @@ class SensorSleep(QuietNode):
         now = time.monotonic()
         self.state, self.why, self.wake_at = 'waking', why, now
         self.scan_at = self.scan_since = None
+        self.projector_on_at = 0.0
         sensor_flag.write('waking', SWITCH_S if self.gp('camera') else 0.0)
         self.flag_at = now
         self.get_logger().info(f'sensors waking ({why})')
+        was_cooling = self.cooling
+        self.cooling = False
+        threading.Thread(
+            target=lambda: (_clocks_wake(), _set_fan_profile('quiet') if was_cooling else None),
+            daemon=True,
+        ).start()
         # right after a restart the drivers' services are not discovered yet: retried while waking
         # (2026-10-12: the start was lost and the watchdog restarted the lidar driver 12 s later)
         self.wake_todo = set()
         if self.gp('lidar') and not self._call(self.start_motor, Empty.Request(), 'start_motor', quiet=True):
             self.wake_todo.add('lidar')
-        if self.gp('camera') and not self._camera(CAMERA_ON, 'on', quiet=True):
+        if self.gp('camera') and not self._camera(CAMERA_WAKE, 'wake', quiet=True):
             self.wake_todo.add('camera')
         self._publish()
 
@@ -226,6 +293,10 @@ class SensorSleep(QuietNode):
         now = time.monotonic()
         if self.busy():
             self.last_active = now
+        if self.projector_on_at and now >= self.projector_on_at:
+            self.projector_on_at = 0.0
+            if self.state in ('waking', 'awake'):
+                self._camera(CAMERA_ON, 'on')
         idle = now - self.last_active
         if self.state == 'awake':
             if self.cam_flag_until and now > self.cam_flag_until:
@@ -245,6 +316,12 @@ class SensorSleep(QuietNode):
             if now - self.flag_at >= 10.0:
                 sensor_flag.write('asleep')
                 self.flag_at = now
+                if self.cooling:
+                    temp_c = max_soc_temp_c()
+                    if temp_c <= COOL_TARGET_C or now >= self.cool_until:
+                        self.cooling = False
+                        self.get_logger().info(f'fan cooldown complete ({temp_c:.1f} C): switching fan back to quiet')
+                        threading.Thread(target=lambda: _set_fan_profile('quiet'), daemon=True).start()
             # a restarted driver comes back running: put it to rest again
             if (self.gp('lidar') and self.scan_since is not None and now - self.scan_at < 1.0
                     and now - self.scan_since > 3.0 and now - self.stop_at > 15.0):
@@ -257,7 +334,7 @@ class SensorSleep(QuietNode):
         elif self.state == 'waking':
             if 'lidar' in self.wake_todo and self._call(self.start_motor, Empty.Request(), 'start_motor', quiet=True):
                 self.wake_todo.discard('lidar')
-            if 'camera' in self.wake_todo and self._camera(CAMERA_ON, 'on', quiet=True):
+            if 'camera' in self.wake_todo and self._camera(CAMERA_WAKE, 'wake', quiet=True):
                 self.wake_todo.discard('camera')
             if now - self.flag_at >= 10.0:
                 sensor_flag.write('waking')
@@ -287,6 +364,8 @@ class SensorSleep(QuietNode):
         """Set the camera's parameters one after the other (the order matters). -> whether it started."""
         if not steps:
             self.get_logger().info(f'camera projector {what}')
+            if what == 'wake':
+                self.projector_on_at = time.monotonic() + 4.0
             return True
         if not self.cam_set.service_is_ready():
             if not quiet:
@@ -315,13 +394,14 @@ class SensorSleep(QuietNode):
         if not self.cam_get.service_is_ready():
             return
         req = GetParameters.Request()
-        req.names = ['depth_module.emitter_enabled', 'depth_module.emitter_on_off']
+        req.names = ['depth_module.emitter_enabled', 'depth_module.emitter_on_off', 'enable_depth']
         self.cam_get.call_async(req).add_done_callback(self._camera_checked)
 
     def _camera_checked(self, fut):
         try:
             vals = fut.result().values
             on, alternating = vals[0].integer_value != 0, vals[1].bool_value
+            depth_on = vals[2].bool_value if len(vals) > 2 else True
         except Exception:  # noqa: BLE001
             return
         now = time.monotonic()
@@ -330,6 +410,13 @@ class SensorSleep(QuietNode):
             # awake came back just after the sleep switch and read as "projector on again")
             return
         if self.state == 'awake':
+            if not depth_on:
+                self.get_logger().info('camera: depth stream was off while awake: enabling streams')
+                if sensor_flag.read() is None:
+                    sensor_flag.write('camera', SWITCH_S)
+                    self.cam_flag_until = now + SWITCH_S + 1.0
+                self._camera(CAMERA_WAKE, 'wake')
+                return
             # the keeper: the camera streams but does not alternate (it starts that way)
             self.cam_bad = 0 if (on and alternating) else self.cam_bad + 1
             if self.cam_bad >= 2 and now - self.cam_changed_at > 15.0:
@@ -340,16 +427,16 @@ class SensorSleep(QuietNode):
                     self.cam_flag_until = now + SWITCH_S + 1.0
                 self._camera(CAMERA_ON, 'alternating')
             return
-        if on and self.state == 'asleep':
+        if (on or depth_on) and self.state == 'asleep':
             # once per sleep: the camera's launch restarting again and again must not become a loop
             # of switch, gap, restart (2026-10-11, before safety_monitor knew the flag)
             if self.cam_reoffs >= 1:
                 if self.cam_reoffs == 1:
-                    self.get_logger().warning('the camera projector came back on again: left on until she wakes')
+                    self.get_logger().warning('the camera came back on again: left on until she wakes')
                     self.cam_reoffs += 1
                 return
             self.cam_reoffs += 1
-            self.get_logger().warning('the camera projector is on again while asleep (driver restarted?): off again')
+            self.get_logger().warning('the camera is on again while asleep (driver restarted?): off again')
             sensor_flag.write('asleep', SWITCH_S)
             self._camera(CAMERA_OFF, 'off')
 
@@ -357,7 +444,7 @@ class SensorSleep(QuietNode):
     def _srv_sleep(self, _req, res):
         if self.state != 'asleep':
             self._sleep('asked')
-        res.success, res.message = True, 'asleep: lidar motor stopped, camera projector off'
+        res.success, res.message = True, 'asleep: lidar motor stopped, camera streams/projector off, clocks unpinned'
         return res
 
     def _srv_wake(self, _req, res):
@@ -370,5 +457,6 @@ class SensorSleep(QuietNode):
     def _publish(self):
         self._pub_at = time.monotonic()
         d = {'state': self.state, 'why': self.why, 'bench': self.bench(),
-             'idle_s': round(time.monotonic() - self.last_active), 'enabled': bool(self.gp('enabled'))}
+             'idle_s': round(time.monotonic() - self.last_active), 'enabled': bool(self.gp('enabled')),
+             'cooling': self.cooling}
         self.state_pub.publish(String(data=json.dumps(d)))
