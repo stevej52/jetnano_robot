@@ -46,6 +46,16 @@
 # same grid laid on the map twice a second (/nvblox_node/map_grid, what the planner
 # sees); Nav2's display-only topics (the footprint 19 a second, the followed path and
 # collision arc 20 a second while driving) are out - /plan and the lookahead point stay.
+#
+# 3D KEYFRAMES (2026-11-13, Steve: "save everything to H2 and we get a full map that we can
+# continue to fill in as we do more and more laps"): every recording, plain or full, also
+# gets <bag>/3d/ - a depth picture and a colour picture twice a second (depth_keyframes,
+# ~0.2 MB a pair, ~45 MB a lap). H2-Host pulls it with the bag and fuses it into the
+# house's 3D map with the bag's own /tf. Measured on the bench: /vo stays at 45 Hz and
+# nvblox at 19 Hz; it costs about a third of one core (camera container 80 -> 96 %, the
+# recorder 13 %). Off for one drive with DRIVE_3D=0, off until further notice with
+# `touch ~/sensors/no-3d`. The live nvblox map cannot do this job: it forgets everything
+# beyond 3 m and builds no mesh while she drives (see cuvslam_nvblox_d435.launch.py).
 
 BAGS=${DRIVE_BAGS:-$HOME/bags}
 # + what the planner saw (drive 41, 2026-10-06: a gap closed at turn three and nothing recorded why;
@@ -75,7 +85,7 @@ mkdir -p "$BAGS"
 # is the shell that started it, and signalling that orphans the recorder with the
 # bag half written. The brackets keep pgrep from matching a shell that mentions them.
 recorder_pid() { pgrep -f "ros2 bag record -o $BAGS/drive-" | head -1; }
-helper_pids() { pgrep -f "[t]egrastats --interval 1000 --logfile $BAGS/"; pgrep -f "[d]rive_log $BAGS/"; }
+helper_pids() { pgrep -f "[t]egrastats --interval 1000 --logfile $BAGS/"; pgrep -f "[d]rive_log $BAGS/"; pgrep -f "[d]epth_keyframes $BAGS/"; }
 left_running() { { recorder_pid; helper_pids; } | while read -r p; do ps -o pid=,args= -p "$p" | cut -c1-110; done; }
 
 stop_pids() {       # SIGTERM, then wait up to 15 s for each
@@ -83,6 +93,18 @@ stop_pids() {       # SIGTERM, then wait up to 15 s for each
     for p in "$@"; do
         for _ in $(seq 1 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
     done
+}
+
+start_3d() {        # after the recorder is up: it creates the bag's folder
+    if [ "${DRIVE_3D:-1}" = 0 ] || [ -e "$HOME/sensors/no-3d" ]; then echo "  3D keyframes: switched off"; return; fi
+    for _ in $(seq 1 10); do [ -d "$BAGS/$NAME" ] && break; sleep 0.5; done
+    if [ ! -d "$BAGS/$NAME" ]; then echo "  3D keyframes: NOT STARTED (the bag's folder never appeared)"; return; fi
+    mkdir -p "$BAGS/$NAME/3d"
+    setsid nohup "$(ros2 pkg prefix jetnano_bringup)/lib/jetnano_bringup/depth_keyframes" "$BAGS/$NAME/3d" \
+        > "$BAGS/$NAME/3d/recorder.log" 2>&1 < /dev/null &
+    sleep 1.5
+    if [ -n "$(pgrep -f "[d]epth_keyframes $BAGS/$NAME/3d")" ]; then echo "  3D keyframes: on"
+    else echo "  3D keyframes: DID NOT START ($(tail -1 "$BAGS/$NAME/3d/recorder.log" 2>/dev/null))"; fi
 }
 
 case "${1:-status}" in
@@ -108,6 +130,7 @@ case "${1:-status}" in
                 stop_pids $(helper_pids); exit 1
             fi
             echo "recording $BAGS/$NAME   (+ $EXTRA)"
+            start_3d
             [ -n "$(pgrep -f "[t]egrastats --interval 1000 --logfile $EXTRA/")" ] && echo "  tegrastats: on" || echo "  tegrastats: DID NOT START"
             [ -n "$(pgrep -f "[d]rive_log $EXTRA")" ] && echo "  drive_log:  on" || { echo "  drive_log:  DID NOT START"; tail -3 "$EXTRA/drive_log.err"; }
             # the check: which topics the recorder has found (Nav2's appear when Nav2 starts)
@@ -122,6 +145,7 @@ case "${1:-status}" in
             setsid nohup ros2 bag record -o "$BAGS/$NAME" $TOPICS > "$BAGS/$NAME.log" 2>&1 < /dev/null &
             sleep 3
             [ -n "$(recorder_pid)" ] && echo "recording $BAGS/$NAME" || { echo "recorder did not start:"; tail -3 "$BAGS/$NAME.log"; exit 1; }
+            start_3d
         fi
         ;;
     stop)
@@ -154,6 +178,9 @@ case "${1:-status}" in
             echo "kept: $(du -sh "$BAG" | cut -f1) bag, $(du -sh "$EXTRA" | cut -f1) extra" \
                  "($(find "$EXTRA/frames" -name '*.jpg' 2>/dev/null | wc -l) pictures)"
         fi
+        if [ -d "$BAG/3d" ]; then
+            echo "3D keyframes: $(find "$BAG/3d" -name 'depth_*.png' | wc -l) ($(du -sh "$BAG/3d" | cut -f1)); H2-Host adds them to the house's 3D map"
+        fi
         if [ -z "$LEFT" ]; then echo "all drive logging is off"; else echo "STILL RUNNING:"; echo "$LEFT"; exit 1; fi
         ;;
     status)
@@ -161,7 +188,8 @@ case "${1:-status}" in
         if [ -n "$PID" ]; then
             BAG=$(cat "$BAGS/current" 2>/dev/null)
             echo "recording $BAG for $(ps -o etime= -p "$PID" | tr -d ' '), $(du -sh "$BAG" 2>/dev/null | cut -f1)"
-            [ -d "$BAG-extra" ] && echo "  full: $(helper_pids | wc -l) of 2 helpers running," \
+            [ -d "$BAG/3d" ] && echo "  3D keyframes: $(find "$BAG/3d" -name 'depth_*.png' | wc -l) so far"
+            [ -d "$BAG-extra" ] && echo "  full: $(helper_pids | wc -l) helpers running (tegrastats, drive_log, 3D keyframes)," \
                 "$(find "$BAG-extra/frames" -name '*.jpg' 2>/dev/null | wc -l) pictures"
         else
             echo "not recording"
