@@ -112,6 +112,24 @@ def judge_reading(v_slow, recent, voltage: float, jump_v: float = 2.0, agree_v: 
     return False, None
 
 
+def hold_absent(gone_since, now: float, v_slow, restart, present_v: float, hold_s: float):
+    """A pack that "vanished" is believed only once it has stayed gone for hold_s.
+
+    The average is about to restart (three readings agree) from "a pack is there" to under the
+    present line. Returns (restart to use, gone_since, held): while held the average and the
+    level stand. 2026-11-15 14:34:57: three garbled 7.37 V reads in a row (1.5 s, the machine
+    busy) restarted the average there; for one second she had "no battery", the safety gate
+    inhibited her for "bench power", sensor_sleep filed her rest as "on the bench", and on
+    waking she searched the whole house for herself and came out unsure.
+    """
+    if restart is not None and v_slow is not None and restart <= present_v < v_slow:
+        gone_since = now if gone_since is None else gone_since
+        if now - gone_since < hold_s:
+            return None, gone_since, True
+        return restart, None, False
+    return restart, None, False
+
+
 def judge_level(readings, warn_v: float, window_s: float = 60.0):
     """Steve's rule (2026-09-30) on the last minute of instant readings [(t, volts)]:
     "If it's low for over a minute straight with no sag, then it's low. If it's low for
@@ -157,6 +175,7 @@ class BatteryMonitor(QuietNode):
         self.declare_parameter('poweroff_max_fall_v', 0.3)
         self.declare_parameter('simulate_start_v', 12.4)
         self.declare_parameter('present_above_v', 8.0)
+        self.declare_parameter('absent_after_s', 5.0)    # "no pack" is believed after this long (hold_absent)
         self.declare_parameter('rate', 2.0)
         self.declare_parameter('slow_s', 5.0)            # the thresholds judge this long an average
         self.declare_parameter('level_window_s', 60.0)   # judge_level: a minute of readings
@@ -170,6 +189,8 @@ class BatteryMonitor(QuietNode):
         self.warn_v = float(self.get_parameter('warn_v_per_cell').value) * self.cells
         self.stop_v = float(self.get_parameter('stop_v_per_cell').value) * self.cells
         self.present_v = float(self.get_parameter('present_above_v').value)
+        self.absent_after_s = float(self.get_parameter('absent_after_s').value)
+        self._gone_since = None          # since when the pack seems gone and is not believed yet
         self.simulate = bool(self.get_parameter('simulate').value)
         self.poweroff_on = bool(self.get_parameter('poweroff').value)
         self.poweroff_v = float(self.get_parameter('poweroff_v_per_cell').value) * self.cells
@@ -297,7 +318,14 @@ class BatteryMonitor(QuietNode):
             self.get_logger().warning(f'INA219 reading {voltage:.2f} V ignored: {self._v_slow:.2f} V a moment ago '
                                       '(a garbled I2C read, not the rail: 44 of 47 on 2026-10-01 were exactly 7.37 V)', throttle_duration_sec=60.0)
             return
-        if restart is not None:
+        restart, self._gone_since, held = hold_absent(self._gone_since, time.monotonic(), self._v_slow, restart,
+                                                      self.present_v, self.absent_after_s)
+        if held:
+            # the reading goes out as read; the average and the level stand until it has lasted
+            self.get_logger().warning(
+                f'INA219 says {voltage:.2f} V, no pack, after {self._v_slow:.2f} V: not believed until it '
+                f'has lasted {self.absent_after_s:.0f} s', throttle_duration_sec=60.0)
+        elif restart is not None:
             self._v_slow = restart                    # first reading, or a pack swapped
         else:
             self._v_slow += (voltage - self._v_slow) * min(1.0, 1.0 / (self.slow_s * self.rate))
@@ -325,6 +353,8 @@ class BatteryMonitor(QuietNode):
             msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_UNKNOWN
             msg.power_supply_health = BatteryState.POWER_SUPPLY_HEALTH_UNKNOWN
         self.pub.publish(msg)
+        if held:
+            return                                    # not a reading to judge her by
 
         now = time.monotonic()
         self.readings.append((now, float(voltage)))

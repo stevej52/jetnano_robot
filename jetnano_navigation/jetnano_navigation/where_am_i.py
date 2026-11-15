@@ -111,6 +111,27 @@ def propagate(pose, odom_then, odom_now):
             math.remainder(ma + a1 - a0, 2 * math.pi))
 
 
+def standing_verdict(near_verdict: str, fit_here: float, whole_verdict: str, accept: float) -> str:
+    """What becomes of a position she already has when a new scan is held against it.
+
+        confirmed   the scan places her where she believes she is: it stands
+        elsewhere   it does not, and the whole map places her: she is there now
+        kept        neither places her, but the scan still fits where she believes she is: it
+                    stands (a look-alike elsewhere is no reason to forget where she is)
+        lost        the scan does not fit there and the map cannot place her: carried away
+
+    2026-11-15: she had parked herself, knew her pose to a few cm, and had not moved. Waking
+    from a rest she was asked "where are you?", searched the whole house as if she knew
+    nothing, found a look-alike 10 % weaker (0.66 vs 0.59; a new box by her spot), said
+    "unsure" - and that verdict replaced the position her localization still held.
+    """
+    if near_verdict == 'placed':
+        return 'confirmed'
+    if whole_verdict == 'placed':
+        return 'elsewhere'
+    return 'kept' if fit_here >= accept else 'lost'
+
+
 class WhereAmI(Node):
 
     def __init__(self):
@@ -170,6 +191,7 @@ class WhereAmI(Node):
         self.state = {'state': 'waiting', 'why': 'settling after start'}
         # her last map pose and the odometry of that moment ((x, y, yaw), (x, y, yaw)), while placed
         self.fix = None
+        self._standing = None            # the last search's standing_verdict, when she had a position
         self.saved = self._read_last()   # where she parked, as written
 
         # only the static transforms (the lidar's mount): /tf itself runs at well over
@@ -431,7 +453,13 @@ class WhereAmI(Node):
                 f'{verdict} ({reason}) in {took:.1f} s from {len(pts)} points; candidates: '
                 + '; '.join(f'{c[0]:.2f} at ({c[1]:+.2f}, {c[2]:+.2f}, '
                             f'{math.degrees(c[3]):.0f} deg)' for c in cands))
-            if verdict == 'placed':
+            if verdict == 'placed' and self._standing in ('confirmed', 'kept') and (
+                    self._unit_active(self.localize_unit) or self._slam_running()):
+                # she had a position and the scan agrees with it: the running localization knows
+                # where she is better than one scan does, so it is not told anything
+                self.done, self.attempt_odom = True, None
+                result['action'] = 'her position stands: the running localization is left alone'
+            elif verdict == 'placed':
                 self.done, self.attempt_odom = True, None
                 self.fix = (tuple(cands[0][1:4]), then[1:4]) if then is not None else None
                 result['action'] = self._act(cands[0], then)
@@ -467,6 +495,24 @@ class WhereAmI(Node):
             if not found:
                 found.append(locate(self.model, pts))
             return found[0]
+
+        self._standing = None
+        believed = self._believed() if why == 'asked' and self.done else None
+        if believed is not None:
+            # she already has a position (asked on waking from a rest, or by the WHERE AM I?
+            # button): hold the scan against it first, and take it from her only if the scan
+            # clearly disagrees - see standing_verdict
+            verdict, reason, cands = self._near(pts, believed[:2], self.last_radius, believed[2], whole)
+            wverdict, wreason = judge(whole(), self.accept, self.margin)
+            here = cands[0][0] if cands else 0.0
+            self._standing = standing_verdict(verdict, here, wverdict, self.home_accept)
+            if self._standing == 'confirmed':
+                return 'placed', f'still where she was: {reason}', cands, self.home_accept, self.home_margin
+            if self._standing == 'kept':
+                return ('placed', f'kept where she was: the scan fits there ({here:.2f}) and no other '
+                        f'place is clearly better ({reason})', cands, self.home_accept, self.home_margin)
+            self.get_logger().info(f'not where she was (fit {here:.2f} there, {reason}): the whole map decides')
+            return wverdict, f'not where she was: {wreason}', whole(), self.accept, self.margin
 
         if why == 'at_home':
             # a person put her on (or near) her spot
@@ -585,6 +631,13 @@ class WhereAmI(Node):
         if then is None or self.odom is None:
             return pose
         return propagate(pose, then[1:4], self.odom[1:4])
+
+    def _believed(self):
+        """Where she believes she is now: her last map pose carried forward by the odometry
+        (x, y, yaw); None when she has none."""
+        if self.fix is None or self.odom is None:
+            return None
+        return propagate(self.fix[0], self.fix[1], self.odom[1:4])
 
     def _act(self, best, then) -> str:
         """Start localization at the answer (carried forward to now), or correct the one
