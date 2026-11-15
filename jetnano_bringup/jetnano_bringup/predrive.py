@@ -28,6 +28,11 @@ guard is active AND its output follows its input (a stale source makes it swallo
 command - drive 16); exactly one Nav2, active; visual odometry flows; the motion check is on;
 the driver armed the ESC and enabled its outputs this boot; the pack is up to a drive; and
 whether a recording runs (a warning). Topics are given 4 s to show up.
+
+Since 2026-11-15 also: every link that carries Nav2's speed commands to the driver has a
+writer and a reader (a helper that hung as it started left the chain open, and nothing else
+noticed); and a camera that is coming back from sensor_sleep's rest is waited for, up to a
+minute, instead of being a NO-GO two seconds after the wake.
 """
 
 import json
@@ -51,6 +56,37 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 LISTEN_S = 4.0
+WAKE_WAIT_S = 60.0
+# Nav2's speed commands on their way to the driver, link by link (navigation.launch.py):
+# topic, who writes it, who reads it
+NAV_CHAIN = (('cmd_vel_nav_smoothed', 'the velocity smoother', 'near_cap'),
+             ('cmd_vel_nav_capped', 'near_cap', "Nav2's collision monitor"),
+             ('cmd_vel_nav_mps', "Nav2's collision monitor", 'nav_translator'),
+             ('cmd_vel_nav', 'nav_translator', 'twist_mux'))
+
+
+def chain_gaps(counts):
+    """Where Nav2's commands would stop. counts: {topic: (publishers, subscribers)}.
+    2026-11-15: nav_translator came up hung (its process alive, never on the graph), so nobody
+    published cmd_vel_nav; every other check passed, predrive said GO, and two drives never moved."""
+    gaps = []
+    for topic, writer, reader in NAV_CHAIN:
+        pubs, subs = counts.get(topic, (0, 0))
+        if pubs == 0:
+            gaps.append(f'nobody publishes {topic} ({writer} is not on the graph)')
+        if subs == 0:
+            gaps.append(f'nobody reads {topic} ({reader} is not on the graph)')
+    return gaps
+
+
+def camera_waking(gate):
+    """True when the safety gate's verdict (its JSON) says the camera is on its way back from a
+    rest: waking restarts the camera pipeline and visual odometry returns 30-45 s later."""
+    try:
+        reasons = ' '.join(json.loads(gate).get('reasons', [])) if gate else ''
+    except (ValueError, AttributeError):
+        return False
+    return 'asleep' in reasons or 'visual odometry' in reasons
 
 
 class Predrive(Node):
@@ -119,6 +155,25 @@ def main(args=None):
             if time.monotonic() - t0 > 1.5:               # a moment more for the mux/guard counts
                 break
 
+    if 'vo' not in n.seen and camera_waking(n.seen.get('gate')):
+        # 2026-11-15: a drive started from her rest was NO-GO "no /vo" two seconds after the wake
+        print(f'  ...   the camera is coming back from her rest: waiting for visual odometry (up to {WAKE_WAIT_S:.0f} s)')
+        t1 = time.monotonic()
+        while 'vo' not in n.seen and time.monotonic() - t1 < WAKE_WAIT_S:
+            rclpy.spin_once(n, timeout_sec=0.1)
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < 3.0:              # and the gate's new verdict on it
+            rclpy.spin_once(n, timeout_sec=0.05)
+
+    def chain_counts():
+        return {t: (n.count_publishers(t), n.count_subscribers(t)) for t, _writer, _reader in NAV_CHAIN}
+
+    counts = chain_counts()
+    t1 = time.monotonic()
+    while chain_gaps(counts) and time.monotonic() - t1 < 3.0:   # a link discovered late is not a gap
+        rclpy.spin_once(n, timeout_sec=0.1)
+        counts = chain_counts()
+
     def o(s):
         ok.append(s)
         print(f'  ok    {s}')
@@ -182,6 +237,13 @@ def main(args=None):
         o('one Nav2, active')
     else:
         b('Nav2 running but not active')
+
+    gaps = chain_gaps(counts)
+    if gaps:
+        b("Nav2's commands would not reach the driver: " + '; '.join(gaps)
+          + ' - a hung helper: sudo systemctl restart jetnano-robot')
+    else:
+        o("Nav2's commands reach the driver (smoother, near_cap, collision monitor, translator, mux)")
 
     o('visual odometry flowing') if 'vo' in n.seen else b('no /vo')
 

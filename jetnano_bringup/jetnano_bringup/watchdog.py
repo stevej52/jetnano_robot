@@ -46,6 +46,12 @@ after each for the respawn to land:
     web page    restart web_teleop;   video: restart csi_cameras
     container   start it if it stopped
     guard       bring the collision guard back to active
+    Nav2's      (translator, speed cap, mission, parking, helper, low-battery homing; only
+      helpers     while jetnano-nav2 runs) restart one that is hung: off the graph, never on
+                  it, or - the translator - publishing nothing, while its process lives on
+
+Before a hung process is restarted, what it was doing (threads, sockets, every thread's
+stack) is saved in ~/watchdog/hung/, so the cause can be found afterwards.
     GPU         failed to start at boot (its firmware did not load): reboot,
                 once - only in the first 15 minutes after boot, never while
                 driving or mapping, never twice in a row; otherwise say so and
@@ -189,11 +195,52 @@ NODE_PROCS = {
 }
 
 
-def node_gone_verdict(gone_s: float, process_alive: bool):
-    """What to say and whether to act when a node has been off the graph for gone_s."""
+# The Nav2 side (jetnano-nav2.service, navigation.launch.py). Its helpers respawn when they die,
+# but on 2026-11-15 nav_translator came up HUNG at boot: the process alive, never on the graph,
+# its three DDS receive threads waiting on a lock with their sockets' queues full. Nav2's commands
+# reached nobody, predrive said GO, and two drives never moved. Watched only while that unit runs
+# (Nav2 is stopped on purpose at times); a hung one is signalled like any other and respawns.
+NAV_UNIT = 'jetnano-nav2'
+NAV_NODES = ('nav_translator', 'near_cap', 'mission', 'nav_park_server', 'nav_helper', 'battery_home')
+NODE_LABELS.update({'nav_translator': 'drive command translator', 'near_cap': 'near-obstacle speed cap',
+                    'mission': 'mission controller', 'nav_park_server': 'parking server',
+                    'nav_helper': 'navigation helper', 'battery_home': 'low-battery homing'})
+NODE_PROCS.update({
+    'nav_translator': proc('jetnano_navigation/nav_translator'),
+    'near_cap': proc('jetnano_navigation/near_cap'),
+    'mission': proc('jetnano_navigation/mission'),
+    'nav_park_server': proc('jetnano_navigation/nav_park --serve'),   # never a `nav_park X Y H` run by hand
+    'nav_helper': proc('jetnano_navigation/nav_helper'),
+    'battery_home': proc('jetnano_navigation/battery_home'),
+})
+# What a node must publish to count as there: a name on the graph with no output is hung all the same.
+NODE_OUTPUT = {'nav_translator': 'cmd_vel_nav'}
+HUNG_AT_START_S = 60.0       # a process this old that has still not joined the graph will not
+
+
+def node_gone_verdict(gone_s: float, process_alive: bool, output: str = ''):
+    """What to say and whether to act when a node has been off the graph for gone_s
+    (output: its name is there but nobody publishes this topic of its)."""
+    if process_alive and output:
+        return f'on the graph but nothing publishes {output} for {gone_s:.0f} s while its process lives on: hung', True
     if process_alive:
         return f'gone from the graph for {gone_s:.0f} s while its process lives on: hung', True
     return f'gone for {gone_s:.0f} s', False
+
+
+def never_seen_verdict(process_age_s, waited_s: float, patience_s: float):
+    """A node that has not been on the graph since its side of the robot started waited_s ago
+    (patience_s: how long that may take). process_age_s: how long its process has run, None when
+    it has none or it is not one we can find. Returns (why, act), or None while it may still come.
+    Before 2026-11-15 this was only ever reported ("never started"); a process that runs and
+    never joins is hung at its start, and only a restart brings it."""
+    if waited_s <= patience_s:
+        return None
+    if process_age_s is None:
+        return 'never started', False
+    if process_age_s > HUNG_AT_START_S:
+        return f'never joined the graph though its process has run for {process_age_s:.0f} s: hung', True
+    return None                  # a young process: just (re)started, give it its minute
 
 HTTP = {
     # 2026-10-01 19:40: web_teleop died while its install was being rebuilt, the launch's own
@@ -307,8 +354,10 @@ class Watchdog(Node):
         self.http_items = {k: Item(k, k, v[1]) for k, v in HTTP.items()}
         self.node_items = {n: Item(n, NODE_LABELS.get(n, n.replace('_', ' ')),
                                    [('signal', NODE_PROCS[n], 20.0), ('signal', NODE_PROCS[n], 40.0)] if n in NODE_PROCS else [])
-                           for n in NODES}
+                           for n in NODES + NAV_NODES}
         self.node_seen = {}
+        self.nav_active = False          # jetnano-nav2 runs: its helpers are watched
+        self.nav_since = 0.0
         self.sys = {}
         self.english = False
         self.container_busy_until = 0.0  # one container action at a time
@@ -345,7 +394,7 @@ class Watchdog(Node):
         self.create_timer(10.0, self._slow_checks)
         self.create_timer(5.0, self._publish_status)
         self._event('start', 'watchdog', f'watching {len(self.items)} streams, {len(NODES)} nodes, '
-                    f'{len(HTTP)} web endpoints; acting: {self.act}')
+                    f'{len(NAV_NODES)} Nav2 helpers, {len(HTTP)} web endpoints; acting: {self.act}')
 
     # ---------------------------------------------------------------- input --
 
@@ -437,12 +486,21 @@ class Watchdog(Node):
         if active and not self.slam_active:
             self.slam_since = now
         self.slam_active = active
+        nav = self._run(['systemctl', 'is-active', NAV_UNIT], timeout=5.0).strip() == 'active'
+        if nav and not self.nav_active:
+            self.nav_since = now
+        self.nav_active = nav
         if self._in_grace():
             return
         names = set(self.get_node_names())
         voice_off = os.path.exists(VOICE_OFF_FLAG)
         for n, item in self.node_items.items():
             if n == 'topic_watch':
+                continue
+            if n in NAV_NODES and not self.nav_active:
+                self.node_seen.pop(n, None)            # Nav2 is off (on purpose, or its unit is restarting)
+                if item.state != 'ok':
+                    item.state, item.step, item.note = 'ok', 0, 'Nav2 is off'
                 continue
             if voice_off and n in VOICE_NODES:
                 # unloaded on purpose: not a fault. 2026-10-04 drive 37: a lap's rescue had loaded the
@@ -452,17 +510,26 @@ class Watchdog(Node):
                 if item.state != 'ok':
                     item.state, item.step, item.note = 'ok', 0, 'voice unloaded'
                 continue
-            if n in names:
+            output = NODE_OUTPUT.get(n, '')
+            silent = bool(output) and n in names and self.count_publishers(output) == 0
+            if n in names and not silent:
                 self.node_seen[n] = now
                 self._good(item, 'running')
             elif n in self.node_seen and now - self.node_seen[n] > self.node_missing_s:
                 alive = n in NODE_PROCS and bool(self._pids(NODE_PROCS[n]))
-                why, act = node_gone_verdict(now - self.node_seen[n], alive)
+                why, act = node_gone_verdict(now - self.node_seen[n], alive, output if silent else '')
                 self._bad(item, why, act=act)      # dead: its respawn brings it back; hung: the ladder does
-            elif n not in self.node_seen and now - self.stack_started > self.expect_after:
-                # never seen since the stack started: before 2026-10-12 only a node that had been
-                # seen once could be reported, so one that never came up looked healthy
-                self._bad(item, 'never started', act=False)
+            elif n not in self.node_seen:
+                # never seen since its side started: before 2026-10-12 only a node that had been
+                # seen once could be reported, so one that never came up looked healthy; before
+                # 2026-11-15 it was only reported, so one that hung as it started stayed hung
+                nav_side = n in NAV_NODES
+                verdict = never_seen_verdict(
+                    self._proc_age(NODE_PROCS[n]) if n in NODE_PROCS else None,
+                    now - (self.nav_since if nav_side else self.stack_started),
+                    HUNG_AT_START_S if nav_side else self.expect_after)
+                if verdict:
+                    self._bad(item, verdict[0], act=verdict[1])
         threading.Thread(target=self._check_http, daemon=True).start()
         self._check_guard(names)
 
@@ -772,6 +839,8 @@ class Watchdog(Node):
     def _do(self, action: str, arg, item=None, settle: float = 0.0) -> None:
         try:
             if action == 'signal':
+                if item is not None and 'hung' in item.note:
+                    self._hung_evidence(arg, item.label)
                 self._restart_process(arg)
             elif action == 'launch':
                 self._relaunch(arg)
@@ -848,6 +917,47 @@ class Watchdog(Node):
     def _pids(self, pattern: str):
         out = self._run(['pgrep', '-f', pattern])
         return [int(x) for x in out.split() if x.isdigit() and int(x) != os.getpid()]
+
+    def _proc_age(self, pattern: str):
+        """Seconds the youngest process matching the pattern has run; None if there is none."""
+        try:
+            with open('/proc/uptime') as f:
+                up = float(f.read().split()[0])
+            tick = os.sysconf('SC_CLK_TCK')
+            ages = []
+            for pid in self._pids(pattern):
+                with open(f'/proc/{pid}/stat') as f:
+                    ages.append(up - int(f.read().rsplit(')', 1)[1].split()[19]) / tick)
+            return min(ages) if ages else None
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _hung_evidence(self, pattern: str, label: str) -> None:
+        """What a hung process is doing, saved before the restart destroys it: its threads and
+        what each waits on, its UDP sockets (a full receive queue = it is not reading), and
+        every thread's stack. 2026-11-15: the translator's hang was cured by a restart and its
+        cause went with it. ~/watchdog/hung/, the newest 30 kept."""
+        folder = os.path.join(os.path.dirname(self.log_file), 'hung')
+        try:
+            os.makedirs(folder, exist_ok=True)
+            for pid in self._pids(pattern)[:2]:
+                parts = [f'{label}: pid {pid}, {time.strftime("%Y-%m-%d %H:%M:%S")}, pattern {pattern}\n',
+                         '== threads\n', self._run(['ps', '-L', '-o', 'tid,stat,pcpu,comm,wchan:24', '-p', str(pid)], 5.0),
+                         '== UDP sockets (Recv-Q, Send-Q, address)\n',
+                         '\n'.join(ln for ln in self._run(['ss', '-uapn'], 5.0).splitlines() if f'pid={pid},' in ln), '\n']
+                if shutil.which('gdb'):
+                    # ptrace_scope 1: only root may attach to a process that is not its child
+                    parts += ['== stacks\n', self._run(
+                        ['sudo', '-n', 'gdb', '-p', str(pid), '-batch', '-ex', 'set pagination off',
+                         '-ex', 'thread apply all bt 30'], 45.0)]
+                name = f'{time.strftime("%Y%m%d-%H%M%S")}-{re.sub(r"[^a-z0-9]+", "_", label.lower())}-{pid}.txt'
+                with open(os.path.join(folder, name), 'w') as f:
+                    f.write(''.join(parts))
+                self._event('evidence', label, f'hung process {pid}: saved {os.path.join(folder, name)}')
+            for old in sorted(os.listdir(folder))[:-30]:
+                os.remove(os.path.join(folder, old))
+        except OSError as exc:
+            self.get_logger().warning(f'hung evidence for {label}: {exc}')
 
     @staticmethod
     def _state(pid: int) -> str:
