@@ -52,11 +52,12 @@ THINK becomes "I don't know. I'm just a robot." Calibrated 2026-09-25: 19 of
 20 routed as intended (the miss, advice, went PASS instead of THINK).
 
 Pictures (``brain/look``, 2026-09-29): a JSON request {"id", "prompt", "system",
-"images": [{"path", "label"}], "max_tokens"} goes to Claude with the images
-(the local model reads text only), on its own thread so it never holds up
-speech, within the same daily budget and spend file; the reply is JSON
-{"id", "text"} or {"id", "error"} on ``brain/look_answer``. nav_helper asks this
-way when she is stuck: the map, the obstacles, the camera's views.
+"images": [{"path", "label"}], "max_tokens"} goes to the LOCAL model with the
+images (Gemma 4 on the PC upstairs reads pictures; since 2026-11-15), on its own
+thread so it never holds up speech; the reply is JSON {"id", "text"} or
+{"id", "error"} on ``brain/look_answer``. nav_helper asks this way when she is
+stuck: the map, the obstacles, the camera's views. Pictures never go to Claude
+(the cloud rules of 2026-10-19); until 2026-11-15 that had shut the whole path.
 """
 
 import collections
@@ -306,6 +307,52 @@ NOT_WORLD = re.compile(r"\b(you|your|yourself|rosie|me|my|i|i'm|steve|diane|lind
                        r"lidar|camera|robot|time|today|tonight|tomorrow|weather|news|now|here)\b", re.I)
 
 
+LOOK_MEDIA = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png'}
+# Where her own pictures are written (nav_helper's out_dir; drive.sh points it into ~/audit).
+# A request on brain/look names files, and a request can come from anything on the ROS graph.
+LOOK_ROOTS = ('~/audit', '/tmp/nav_helper')
+
+
+def look_content(images, prompt: str, max_px: int, roots=None) -> list:
+    """The pictures and the question as the local model's API takes them (OpenAI-style parts).
+
+    Each picture must be one of her own (under ``roots``), a PNG or JPEG under 4 MB. It is
+    shrunk until its longer side is at most ``max_px``: the model upstairs encodes pictures on
+    the CPU, and the guard in front of it closes a connection that stays silent for 60 s.
+    Measured 2026-11-15 on JEDIPC (Gemma 4, picture encoder not on the GPU): a 480 px drawing
+    4 s, the camera sheet 9 s at 672 px, 25 s at 896 px, over a minute at its full 1200 px;
+    the whole rescue question (two drawings and the sheet) 21 s at 672 px, 38 s at 896 px.
+    """
+    import base64
+    import cv2
+    allowed = [os.path.realpath(os.path.expanduser(r)) + os.sep for r in (LOOK_ROOTS if roots is None else roots)]
+    content = []
+    for img in images:
+        path = os.path.realpath(str(img.get('path', '')))
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in LOOK_MEDIA or not os.path.isfile(path) or os.path.getsize(path) > 4_000_000:
+            raise ValueError(f'unusable image {path!r}')
+        if not any(path.startswith(a) for a in allowed):
+            raise PermissionError(f'{path!r} is not one of her own pictures')
+        pic = cv2.imread(path, cv2.IMREAD_COLOR)
+        if pic is None:
+            raise ValueError(f'unreadable image {path!r}')
+        h, w = pic.shape[:2]
+        if max(h, w) > max_px:
+            k = max_px / max(h, w)
+            pic = cv2.resize(pic, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode('.png' if ext == '.png' else '.jpg', pic,
+                               [] if ext == '.png' else [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if not ok:
+            raise ValueError(f'cannot encode image {path!r}')
+        if img.get('label'):
+            content.append({'type': 'text', 'text': str(img['label'])})
+        content.append({'type': 'image_url', 'image_url': {
+            'url': f'data:{LOOK_MEDIA[ext]};base64,' + base64.standard_b64encode(buf.tobytes()).decode('ascii')}})
+    content.append({'type': 'text', 'text': prompt})
+    return content
+
+
 def fact_question(text: str) -> bool:
     """A question about the world, for Claude directly (see FACT_QUESTION)."""
     t = re.sub(r"^\W*(?:hey |ok |okay )?rosie\W*", '', text.strip(), flags=re.I)
@@ -437,7 +484,14 @@ class Brain(Node):
         self._publish_ready()
         self.create_timer(30.0, self._check_local)
         threading.Thread(target=self._work, daemon=True, name='brain').start()
-        # pictures to Claude (nav_helper, when she is stuck): their own queue and thread
+        # pictures to the local model (nav_helper, when she is stuck): their own queue and thread
+        self.declare_parameter('look_max_px', 672)        # a picture's longer side, as sent (see look_content)
+        self.declare_parameter('look_timeout_s', 90.0)    # the guard upstairs gives up first, at 60 s of silence
+        self.declare_parameter('look_max_tokens', 700)
+        self.look_max_px = int(p('look_max_px'))
+        self.look_timeout = float(p('look_timeout_s'))
+        self.look_max_tokens = int(p('look_max_tokens'))
+        self._sees = (0.0, False)                         # (when asked, whether the local model reads pictures)
         self.look_pub = self.create_publisher(String, 'brain/look_answer', 10)
         self.look_queue = queue.Queue()
         self.create_subscription(String, 'brain/look', lambda m: self.look_queue.put(m.data), 10)
@@ -650,7 +704,20 @@ class Brain(Node):
 
     # ------------------------------------------------------------ pictures --
 
-    LOOK_MEDIA = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png'}
+    def _local_sees(self) -> bool:
+        """Whether the local model reads pictures (its /v1/models lists "multimodal"); asked
+        again after ten minutes, or at once after a no."""
+        at, sees = self._sees
+        if sees and time.monotonic() - at < 600.0:
+            return True
+        try:
+            with urllib.request.urlopen(self.local_url + '/v1/models', timeout=3.0) as r:
+                listed = json.loads(r.read())
+            sees = any('multimodal' in (m.get('capabilities') or []) for m in listed.get('models', []))
+        except (OSError, urllib.error.URLError, ValueError):
+            sees = False
+        self._sees = (time.monotonic(), sees)
+        return sees
 
     def _look_work(self) -> None:
         while True:
@@ -672,9 +739,59 @@ class Brain(Node):
             self.look_pub.publish(out)
 
     def _look(self, req: dict) -> str:
-        # No supplied path, approval text, or model output can authorize a file
-        # read or paid external transfer through this local inference client.
-        raise PermissionError('Cloud image transfers are disabled in the local Qwen process')
+        """One question about some pictures, to the local model; the answer's text.
+
+        Pictures stay in the house: they go to the model on Steve's own network and never to
+        the cloud - that rule (Codex, 2026-10-19) stands. But from then until 2026-11-15 this
+        refused every request, because the local model of the day read text only: so "ask when
+        she is stuck", a thing she was using, was off, and on 2026-11-15 a rescue in the dining
+        room ended "no usable advice (PermissionError ...)". The model upstairs has read
+        pictures since Gemma (2026-11); Steve: "open Gemma back up... make it so that they
+        work together". Only her own pictures are read (look_content), nothing is paid for.
+        """
+        up = self.local_up if self._local_open else self._local_ok()   # no third connection: see _local_open
+        if self.backend not in ('auto', 'local') or not up:
+            raise RuntimeError('the local model is not answering, and pictures do not leave the house')
+        if not self._local_sees():
+            raise RuntimeError('the local model does not read pictures')
+        content = look_content(req.get('images', [])[:12], str(req.get('prompt', '')), self.look_max_px)
+        messages = [{'role': 'user', 'content': content}]
+        if req.get('system'):
+            messages.insert(0, {'role': 'system', 'content': str(req['system'])})
+        body = json.dumps({'model': self.local_model, 'stream': True, 'temperature': 0.2,
+                           'max_tokens': max(64, min(int(req.get('max_tokens', 700)), self.look_max_tokens)),
+                           'stream_options': {'include_usage': True}, 'messages': messages}).encode()
+        request = urllib.request.Request(self.local_url + '/v1/chat/completions', data=body,
+                                         headers={'Content-Type': 'application/json'})
+        t0 = time.monotonic()
+        r = self._local_call(request, self.look_timeout)
+        parts, usage, first = [], {}, None
+        try:
+            for raw in r:
+                first = first if first is not None else time.monotonic() - t0
+                line = raw.decode('utf-8', 'replace').strip()
+                if not line.startswith('data:'):
+                    continue
+                data = line[5:].strip()
+                if data == '[DONE]':
+                    break
+                j = json.loads(data)
+                delta = ((j.get('choices') or [{}])[0].get('delta') or {}).get('content')
+                if delta:
+                    parts.append(delta)
+                usage = j.get('usage') or usage
+        finally:
+            r.close()
+            self._local_closed()
+        text = ''.join(parts).strip()
+        if not text:
+            raise RuntimeError('the local model said nothing')
+        pictures = sum(1 for c in content if c['type'] == 'image_url')
+        self.get_logger().info(
+            f'look {req.get("id", "")}: {pictures} picture(s) to the local model ({len(body) // 1000} kB), '
+            f'{usage.get("prompt_tokens", "?")} in / {usage.get("completion_tokens", "?")} out, first word '
+            f'{first or 0.0:.1f} s, {time.monotonic() - t0:.1f} s in all: "{" ".join(text.split())[:120]}"')
+        return text
 
     # ------------------------------------------------------------- spend --
 

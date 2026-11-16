@@ -38,7 +38,7 @@ unless it is the way home (--home, nav_park's legs); "low soon" only gets a warn
 (Steve, 2026-09-30: "don't start what you can't finish, and go home when the countdown plays").
 
 --rescue (2026-09-29): if the goal fails, back out along her own track (nav_helper
-~/retrace) and try again; if that fails too, ask Claude with pictures (nav_helper ~/ask:
+~/retrace) and try again; if that fails too, ask the model upstairs with pictures (nav_helper ~/ask:
 the house map, the obstacles, a camera sweep) and do what it picks - back out further, go
 by a point it chose first (checked against the costmap like any goal), wait, or give up -
 at most twice.
@@ -407,7 +407,7 @@ def main():
             announce(f'she was sent to map ({gx:+.2f}, {gy:+.2f}); Nav2 gave up'
                      + (', backing out along her track and trying again did not help' if ask == 0 else
                         ', and the last advice did not work either'))
-            print('rescue: asking Claude (house map, obstacles, camera sweep)...', flush=True)
+            print('rescue: asking the model upstairs (house map, obstacles, camera sweep)...', flush=True)
             ok, msg = helper('ask', 200.0)
             try:
                 out = json.loads(msg)

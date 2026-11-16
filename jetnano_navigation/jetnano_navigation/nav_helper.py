@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Help for when Rosie is stuck: back out along her own track, and ask Claude with pictures.
+"""Help for when Rosie is stuck: back out along her own track, and ask the model upstairs with pictures.
 
 Runs beside Nav2 (navigation.launch.py). Services (std_srvs/Trigger):
 
@@ -25,7 +25,7 @@ Runs beside Nav2 (navigation.launch.py). Services (std_srvs/Trigger):
     ~/snapshot   the pictures only, in `out_dir`/<time>/: the house map round her, a close-up of
                  the obstacles (lidar and camera, her front up) and a sheet of camera views - a
                  pan-tilt sweep, the depth camera, the rear camera.
-    ~/ask        the pictures to Claude through the brain (brain/look: the key and the day's
+    ~/ask        the pictures to the local model through the brain (brain/look; was Claude: the key and the day's
                  budget stay there), with what she was trying to do (nav_helper/goal,
                  nav_helper/situation); the reply is checked (stuck_help.parse_advice) and
                  returned as JSON in the response message.

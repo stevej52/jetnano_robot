@@ -28,7 +28,7 @@ responsive to the safety gate and to commands:
 - a line a second with where she is and what the driver gets, the passed waypoints, and
   the result line nav_route printed;
 - the rescue when Nav2 gives up on a waypoint (nav_goal --rescue, inside the lap since
-  2026-10-02): back out along her track and retry, ask Claude with her pictures (at most
+  2026-10-02): back out along her track and retry, ask the model upstairs with her pictures (at most
   RESCUE_ASKS), do as advised (wait, via, retrace), else skip that waypoint and go on.
 The gate's holds are the controller's: it calls hold() (cancel, keep the rest) and
 resume() (send the rest again).
@@ -389,7 +389,7 @@ class RouteRun:
             return
         if r['asks'] < RESCUE_ASKS and self.n.ask_cli.service_is_ready():
             r['asks'] += 1
-            self.say(f'rescue: {why} again; asking Claude (house map, obstacles, camera sweep), ask {r["asks"]} of {RESCUE_ASKS}')
+            self.say(f'rescue: {why} again; asking the model upstairs (house map, obstacles, camera sweep), ask {r["asks"]} of {RESCUE_ASKS}')
             self.n.load_voice()
             r['future'] = self.n.ask_cli.call_async(Trigger.Request())
             self.pending = remaining

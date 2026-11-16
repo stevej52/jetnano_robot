@@ -117,7 +117,7 @@ class Mission(QuietNode):
         self.clear_clis = [self.create_client(ClearEntireCostmap, name) for name in
                            ('/global_costmap/clear_entirely_global_costmap', '/local_costmap/clear_entirely_local_costmap')]
         self.snap_cli = self.create_client(Trigger, '/nav_helper/snapshot')
-        # the rescue's helpers (route_run): back out along her track, ask Claude, speak
+        # the rescue's helpers (route_run): back out along her track, ask the model upstairs, speak
         self.retrace_cli = self.create_client(Trigger, '/nav_helper/retrace')
         self.ask_cli = self.create_client(Trigger, '/nav_helper/ask')
         self.helper_params = self.create_client(SetParameters, '/nav_helper/set_parameters')

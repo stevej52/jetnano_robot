@@ -245,7 +245,7 @@ def contact_sheet(views, cols=3, cell_w=400, cell_h=300):
 # ------------------------------------------------------------------ the answer --
 
 def parse_advice(text):
-    """Claude's reply -> a checked dict, or None if there is no usable one. Numbers are
+    """The model's reply -> a checked dict, or None if there is no usable one. Numbers are
     clamped to what she can safely do; anything else is dropped."""
     m = re.search(r'\{.*\}', text or '', re.S)
     if not m:
