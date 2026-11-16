@@ -8,7 +8,14 @@
 #     drive.sh N                       -> the house lap (kitchen island + dining table), then park
 #     drive.sh N X Y H  X Y H ...      -> that route instead (map metres and degrees), then park
 #     drive.sh N --no-park ...         -> route only
+#     drive.sh N --park-at X Y H ...   -> park there instead of on her spot (0 0 0); the lap's end moves
+#                                         with it, so the parking still takes over while she rolls
 #     drive.sh N --force ...           -> drive on a NO-GO from predrive (you were warned)
+#
+# 2026-11-15: a box stood 5 cm behind her spot, so the laps were run with --no-park and the parking
+# started by hand afterwards at (0.22, -0.10) - and she stood about 10 s at the lap's end before the
+# parking had even started (Steve: "there's a huge delay... we fixed it, and now it's back").
+# --park-at keeps the rolling hand-over for a spot that has moved.
 #
 # Steps: predrive (GO/NO-GO), rail_check (the head), record on, the route through the mission
 # controller (mission_cmd route), nav_park,
@@ -24,11 +31,14 @@ export FASTRTPS_DEFAULT_PROFILES_FILE=${FASTRTPS_DEFAULT_PROFILES_FILE:-/etc/jet
 S="$HOME/ros2_ws/src/jetnano_robot/jetnano_bringup/scripts"
 
 N=$1; shift
-[ -n "$N" ] || { echo "usage: drive.sh N [--no-park] [--force] [X Y H ...]" >&2; exit 2; }
+[ -n "$N" ] || { echo "usage: drive.sh N [--no-park] [--park-at X Y H] [--force] [X Y H ...]" >&2; exit 2; }
 PARK=1; FORCE=0; RAIL=0
+PARK_AT="${PARK_AT:-0 0 0}"
 while [ "${1#--}" != "$1" ]; do
     case "$1" in
         --no-park) PARK=0 ;;
+        --park-at) [ $# -ge 4 ] || { echo "--park-at needs X Y H" >&2; exit 2; }
+                   PARK_AT="$2 $3 $4"; shift 3 ;;
         --force)   FORCE=1 ;;
         --rail)    RAIL=1 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
@@ -55,7 +65,13 @@ done
 # Drive 61: x 6.92 alone widened her line (vacuum 26 cm, was 15-17) but the drop circle (0.7 m) still met
 # her path at (6.89, -7.17) - same "Start occupied". So waypoint 8 also goes north, -6.5 -> -6.10 (open floor
 # north of y -5.9; she ran up to ~-6.1 before turning anyway): dropped at y ~-6.8, rear ~9 cm off the padding.
-LAP="2.95 -2.40 -90  3.00 -3.40 -90  1.2 -4.4 180  -0.45 -5.6 -90  1.5 -7.3 0  4.5 -7.5 0  6.5 -7.7 20  6.92 -6.10 90  5.54 -5.49 180  3.14 -4.33 110  3.00 -1.95 90  0.85 -0.81 134"
+lap_end() {
+    # The lap's last waypoint for a parking spot X Y H: that spot's arc start. (0.85, -0.81, 134) for
+    # her spot (0 0 0) - test_nav_park.py - and the same offset, turned and moved with the spot.
+    awk -v x="$1" -v y="$2" -v h="$3" 'BEGIN { r = h * 3.14159265358979 / 180
+        printf "%.2f %.2f %.0f", x + 0.85 * cos(r) + 0.81 * sin(r), y + 0.85 * sin(r) - 0.81 * cos(r), 134 + h }'
+}
+LAP="2.95 -2.40 -90  3.00 -3.40 -90  1.2 -4.4 180  -0.45 -5.6 -90  1.5 -7.3 0  4.5 -7.5 0  6.5 -7.7 20  6.92 -6.10 90  5.54 -5.49 180  3.14 -4.33 110  3.00 -1.95 90  $(lap_end $PARK_AT)"
 ROUTE="${*:-$LAP}"
 
 D="$HOME/audit/$(date +%F)/drive$N"
@@ -63,6 +79,7 @@ mkdir -p "$D"
 exec > >(tee -a "$D/console.log") 2>&1
 echo "== drive $N  $(date '+%F %T')"
 echo "   route: $ROUTE"
+[ "$PARK" = 1 ] && [ "$PARK_AT" != "0 0 0" ] && echo "   parking at: $PARK_AT (not her spot 0 0 0)"
 
 echo "== preflight  $(date +%T)"
 # tests are driven with her voice and hearing unloaded (Steve, 2026-10-01: the microphone's USB
@@ -124,7 +141,7 @@ echo "== route  $(date +%T)"
 # she stood ~6 s at the arc's start while a separate nav_park started); its lines come back
 # in route.log as "park: ..."
 PARKARG=""
-[ "$PARK" = 1 ] && PARKARG="--park 0 0 0"
+[ "$PARK" = 1 ] && PARKARG="--park $PARK_AT"
 # the computer's view of the first 15 s (2026-10-15: Nav2's TF listener lags as a goal starts)
 "$S/goal_start_profile.sh" "$D/start_profile" 15 > /dev/null 2>&1 &
 timeout 700 ros2 run jetnano_navigation mission_cmd route $ROUTE --timeout 300 $PARKARG > "$D/route.log" 2>&1
@@ -150,7 +167,7 @@ if [ "$PARK" = 1 ]; then
         # no handover (an older controller, no parking server, a route that ended elsewhere): as before
         sleep 1
         echo "== park  $(date +%T)"
-        timeout 600 ros2 run jetnano_navigation nav_park > "$D/park.log" 2>&1
+        timeout 600 ros2 run jetnano_navigation nav_park $PARK_AT > "$D/park.log" 2>&1
         grep -v "^\[WARN\]" "$D/park.log" | sed 's/^/   /'
         echo "   park took $(( $(date +%s) - T1 )) s"
     fi
