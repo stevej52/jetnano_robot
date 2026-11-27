@@ -10,6 +10,10 @@
 #     drive.sh N --no-park ...         -> route only
 #     drive.sh N --park-at X Y H ...   -> park there instead of on her spot (0 0 0); the lap's end moves
 #                                         with it, so the parking still takes over while she rolls
+#     drive.sh N --from-here ...       -> start where she stands, not on her spot: only that check is waived
+#                                         (2026-11-26; use with --no-park or --park-at)
+#     drive.sh N --explore [MINUTES]   -> no route: she runs around on what she sees and hits nothing
+#                                         (explore.py, 2026-11-26; 3 minutes unless told; no parking)
 #     drive.sh N --force ...           -> drive on a NO-GO from predrive (you were warned)
 #
 # 2026-11-15: a box stood 5 cm behind her spot, so the laps were run with --no-park and the parking
@@ -31,14 +35,17 @@ export FASTRTPS_DEFAULT_PROFILES_FILE=${FASTRTPS_DEFAULT_PROFILES_FILE:-/etc/jet
 S="$HOME/ros2_ws/src/jetnano_robot/jetnano_bringup/scripts"
 
 N=$1; shift
-[ -n "$N" ] || { echo "usage: drive.sh N [--no-park] [--park-at X Y H] [--force] [X Y H ...]" >&2; exit 2; }
-PARK=1; FORCE=0; RAIL=0
+[ -n "$N" ] || { echo "usage: drive.sh N [--no-park] [--park-at X Y H] [--from-here] [--force] [X Y H ...]" >&2; exit 2; }
+PARK=1; FORCE=0; RAIL=0; HERE=""; EXPLORE=""
 PARK_AT="${PARK_AT:-0 0 0}"
 while [ "${1#--}" != "$1" ]; do
     case "$1" in
         --no-park) PARK=0 ;;
         --park-at) [ $# -ge 4 ] || { echo "--park-at needs X Y H" >&2; exit 2; }
                    PARK_AT="$2 $3 $4"; shift 3 ;;
+        --from-here) HERE="--from-here" ;;
+        --explore) EXPLORE=3; PARK=0; HERE="--explore"
+                   case "$2" in ''|*[!0-9.]*) ;; *) EXPLORE=$2; shift ;; esac ;;
         --force)   FORCE=1 ;;
         --rail)    RAIL=1 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
@@ -73,12 +80,13 @@ lap_end() {
 }
 LAP="2.95 -2.40 -90  3.00 -3.40 -90  1.2 -4.4 180  -0.45 -5.6 -90  1.5 -7.3 0  4.5 -7.5 0  6.5 -7.7 20  6.92 -6.10 90  5.54 -5.49 180  3.14 -4.33 110  3.00 -1.95 90  $(lap_end $PARK_AT)"
 ROUTE="${*:-$LAP}"
+[ -n "$EXPLORE" ] && ROUTE=""
 
 D="$HOME/audit/$(date +%F)/drive$N"
 mkdir -p "$D"
 exec > >(tee -a "$D/console.log") 2>&1
 echo "== drive $N  $(date '+%F %T')"
-echo "   route: $ROUTE"
+if [ -n "$EXPLORE" ]; then echo "   explore: $EXPLORE min, no route"; else echo "   route: $ROUTE"; fi
 [ "$PARK" = 1 ] && [ "$PARK_AT" != "0 0 0" ] && echo "   parking at: $PARK_AT (not her spot 0 0 0)"
 
 echo "== preflight  $(date +%T)"
@@ -110,7 +118,7 @@ echo "   predrive  $(date +%T)"
 "$S/drive_record.sh" start > "$D/record_start.log" 2>&1 &
 REC=$!
 # jetnano_bringup/predrive.py: the same checks as predrive.sh in one process, seconds not a minute
-if ! ros2 run jetnano_bringup predrive; then
+if ! ros2 run jetnano_bringup predrive $HERE; then
     if [ "$FORCE" = 1 ]; then echo "   NO-GO overridden (--force)"; else
         echo "   NO-GO: not driving"; wait $REC; "$S/drive_record.sh" stop > /dev/null 2>&1; exit 1; fi
 fi
@@ -144,9 +152,14 @@ PARKARG=""
 [ "$PARK" = 1 ] && PARKARG="--park $PARK_AT"
 # the computer's view of the first 15 s (2026-10-15: Nav2's TF listener lags as a goal starts)
 "$S/goal_start_profile.sh" "$D/start_profile" 15 > /dev/null 2>&1 &
-timeout 700 ros2 run jetnano_navigation mission_cmd route $ROUTE --timeout 300 $PARKARG > "$D/route.log" 2>&1
+if [ -n "$EXPLORE" ]; then
+    # no route and no Nav2 goal: explore.ExploreRun inside the mission controller; its story lands in route.log too
+    timeout "$(awk -v m="$EXPLORE" 'BEGIN { printf "%d", m * 60 + 120 }')" ros2 run jetnano_navigation mission_cmd explore "$EXPLORE" > "$D/route.log" 2>&1
+else
+    timeout 700 ros2 run jetnano_navigation mission_cmd route $ROUTE --timeout 300 $PARKARG > "$D/route.log" 2>&1
+fi
 RC=$?
-grep -v "^\[WARN\]" "$D/route.log" | grep -E "^result|passed waypoint|stretches|moved|refus|clear|battery|timeout|nobody|handing over" | sed 's/^/   /'
+grep -v "^\[WARN\]" "$D/route.log" | grep -E "^result|passed waypoint|stretches|moved|refus|clear|battery|timeout|nobody|handing over|fences|backing out|waiting" | sed 's/^/   /'
 T1=$(date +%s)
 echo "   route took $((T1 - T0)) s (exit $RC)"
 
@@ -192,6 +205,8 @@ EOF
     [ -f "$D/crashes.json" ] && cp "$D/crashes.json" "$BAG/"
     echo "   bag: $BAG (+ drive.json, route.log, park.log, crashes.json)"
     # the lap's scorecard against the ground zero (2026-10-07): $D/report.txt and the bag's copy
-    echo "== report"
-    nice python3 "$S/lap_report.py" "$BAG" "$D" 2>/dev/null | sed 's/^/   /' || echo "   (report failed)"
+    if [ -z "$EXPLORE" ]; then                       # an explore is no lap: nothing to score it against
+        echo "== report"
+        nice python3 "$S/lap_report.py" "$BAG" "$D" 2>/dev/null | sed 's/^/   /' || echo "   (report failed)"
+    fi
 fi

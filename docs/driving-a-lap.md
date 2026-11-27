@@ -6,6 +6,9 @@
 drive.sh N                       the house lap (kitchen island + dining table), then park
 drive.sh N X Y H  X Y H ...      that route instead (map metres and degrees), then park
 drive.sh N --no-park ...         route only
+drive.sh N --park-at X Y H ...   park there instead of on her spot (0 0 0)
+drive.sh N --from-here ...       start where she stands, not on her spot: only that check is waived
+drive.sh N --explore [MINUTES]   no route: she runs around on what she sees and hits nothing (3 min)
 drive.sh N --force ...           drive on a NO-GO from predrive (you were warned)
 drive.sh N --rail ...            the head-camera pan test of the servo rail first (2 s)
 ```
@@ -27,6 +30,31 @@ What it does, in order:
 6. Stops the recorder and writes the run's files into the bag.
 
 Preflight is about 12 s with Nav2 already up, about 25 s when Nav2 has to start.
+
+## Explore: no goal, hit nothing
+
+```
+drive.sh N --explore [MINUTES]                                   recorded, with the pre-drive check
+ros2 run jetnano_navigation mission_cmd explore [MINUTES] [--speed 0.30] [--leash 6]
+ros2 run jetnano_navigation mission_cmd cancel                   stop it
+```
+
+Built 2026-11-26 (`jetnano_navigation/explore.py`); unit tests and the simulator only, not yet
+driven on the floor. She steers by Nav2's local costmap (the lidar and the camera, a 4 m window
+round her), not by the house map, so a wrong map pose cannot stop or mislead her. Ten times a
+second she picks the arc that is longest, least crowded and leads somewhere new; with nothing
+ahead she reverses out along her own track until there is a way off it. Her commands enter at the
+head of Nav2's chain (`cmd_vel_nav_raw`), so the smoother, near_cap, the collision monitor, the
+safety gate, STOP and "a person took the wheel" all apply as on a lap.
+
+Two fences, because no sensor of hers sees a step down (porch, garage, patio door): a leash from
+where she started (6 m; it pulls from 60 % of its length), and, when where_am_i has placed her,
+the house map: she does not end an arc on floor the map does not know, nor in a keep-out box.
+Unsure of the map, the leash is 3 m. The pre-drive check for explore warns instead of refusing
+when she is not placed, and does not ask for a start on her spot.
+
+In the simulator: `tools/rosie_sim/explore_sim.py` (4 minutes from her spot: 49 m, 5 back-outs,
+0 bumps, 0 waits).
 
 ## Several laps in a row
 

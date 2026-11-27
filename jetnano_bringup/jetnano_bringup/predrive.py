@@ -136,6 +136,23 @@ class Predrive(Node):
         return fut.result() if fut.done() else None
 
 
+def start_check(x, y, yaw_deg, from_here=False):
+    """(ok, line) for where she starts: on the parking spot (within 0.6 m), or anywhere when the
+    person asked for a start from where she stands (predrive --from-here, drive.sh --from-here).
+
+    2026-11-26: Steve asked for a drive "from its starting point right now"; the only way past
+    this check was drive.sh --force, which waives every other NO-GO with it. (That day she was on her
+    spot all along: the map pose that put her in the dining room was wrong.) The route's own
+    costmap check and the planner still refuse a start she cannot leave."""
+    off = math.hypot(x, y)
+    line = f'start x {x:+.2f} y {y:+.2f} heading {yaw_deg:+.0f} deg, {off:.2f} m from the spot'
+    if off <= 0.6:
+        return True, line
+    if from_here:
+        return True, line + ' - starting from here, as asked (--from-here)'
+    return False, line + ' - not on the parking spot (drive her there first, facing the hall)'
+
+
 def main(args=None):
     rclpy.init(args=args)
     n = Predrive()
@@ -198,6 +215,11 @@ def main(args=None):
         o(f'placed on the map ({fit.split(",")[0]})')
     elif where and '"bench"' in where:
         b('she is on the bench')
+    elif '--explore' in sys.argv:
+        # explore steers by the local costmap, not the house map (explore.py): unsure of the map
+        # she still goes, on a short leash
+        w(f'not sure where she is on the map ({where[:40] if where else "no verdict from where_am_i"}): '
+          'explore keeps to a short leash')
     else:
         b(f'not localised: {where[:60] if where else "no verdict from where_am_i"}')
 
@@ -263,9 +285,9 @@ def main(args=None):
         tr = n.buf.lookup_transform('map', 'base_footprint', Time()).transform
         qx = tr.rotation
         yaw = math.degrees(math.atan2(2 * (qx.w * qx.z + qx.x * qx.y), 1 - 2 * (qx.y * qx.y + qx.z * qx.z)))
-        off = math.hypot(tr.translation.x, tr.translation.y)
-        line = f'start x {tr.translation.x:+.2f} y {tr.translation.y:+.2f} heading {yaw:+.0f} deg, {off:.2f} m from the spot'
-        o(line) if off <= 0.6 else b(line + ' - not on the parking spot (drive her there first, facing the hall)')
+        good, line = start_check(tr.translation.x, tr.translation.y, yaw,
+                                 from_here='--from-here' in sys.argv or '--explore' in sys.argv)
+        o(line) if good else b(line)
     except Exception:  # noqa: BLE001
         b('no map pose for the start check')
 

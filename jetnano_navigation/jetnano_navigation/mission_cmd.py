@@ -19,6 +19,8 @@ pictures) and the result line, exit 0 on SUCCEEDED.
     ros2 run jetnano_navigation mission_cmd goal X Y HEADING_DEG [TIMEOUT_S] [--exact]   (--exact: arrive facing HEADING)
     ros2 run jetnano_navigation mission_cmd route X Y H  X Y H ...  [--timeout S] [--park X Y H]
         --park: the lap's end is handed to the parking server while she rolls (her spot: 0 0 0)
+    ros2 run jetnano_navigation mission_cmd explore [MINUTES] [--speed M_PER_S] [--leash METRES]
+        no goal: she runs around on what she sees and hits nothing (explore.py); 3 minutes unless told
     ros2 run jetnano_navigation mission_cmd cancel | resume | status
 """
 
@@ -76,6 +78,14 @@ def main(argv=None):
         cmd = {'do': 'route', 'waypoints': [nums[i:i + 3] for i in range(0, len(nums), 3)]}
         if park:
             cmd['then_park'] = park
+    elif do == 'explore':
+        cmd = {'do': 'explore'}
+        for flag, key in (('--speed', 'speed'), ('--leash', 'leash_m')):
+            if flag in argv:
+                i = argv.index(flag)
+                cmd[key] = float(argv[i + 1])
+                del argv[i:i + 2]
+        cmd['seconds'] = 60.0 * float(argv[1]) if len(argv) > 1 else 180.0
     elif do in ('cancel', 'resume', 'status'):
         cmd = {'do': do}
     else:
@@ -120,7 +130,7 @@ def main(argv=None):
         rclpy.spin_once(n, timeout_sec=0.05)
     pub.publish(String(data=json.dumps(cmd)))
     print(f'-> {json.dumps(cmd)}', flush=True)
-    if do in ('goal', 'route'):
+    if do in ('goal', 'route', 'explore'):
         # The controller does not de-duplicate ids, so send again only if it is still idle
         # without ours: then the first one was lost.
         end = time.monotonic() + 3.0

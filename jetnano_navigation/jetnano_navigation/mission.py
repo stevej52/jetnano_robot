@@ -29,6 +29,8 @@ Commands (JSON on /mission/command):
         planner, the route's rescue, the stall rule, 300 s) unless "exact": true or "planner":
         "GridBased" asks for the old exact-heading goal (house-tour sim: stuck 13-22 -> 2-3 of 199)
     {"do": "route", "waypoints": [[x, y, heading_deg], ...], "timeout_s": 300}     (route_run.RouteRun)
+    {"do": "explore", "seconds": 180, "speed": 0.30, "leash_m": 6}     (explore.ExploreRun, 2026-11-26)
+        no goal: she runs around on the local costmap and hits nothing; Nav2 plans nothing
     {"do": "cancel"}      {"do": "resume"}      {"do": "status"}
 
 Until 2026-10-02 every script (nav_goal, nav_route, nav_park, meet, battery_home) opened its
@@ -66,6 +68,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 
+from jetnano_navigation.explore import ExploreRun
 from jetnano_navigation.nav_goal import yaw
 from jetnano_navigation.nav_route import pose_msg
 from jetnano_navigation.route_run import RouteRun
@@ -117,6 +120,13 @@ class Mission(QuietNode):
         self.clear_clis = [self.create_client(ClearEntireCostmap, name) for name in
                            ('/global_costmap/clear_entirely_global_costmap', '/local_costmap/clear_entirely_local_costmap')]
         self.snap_cli = self.create_client(Trigger, '/nav_helper/snapshot')
+        # explore (explore.ExploreRun): her own commands at the head of Nav2's chain, the local
+        # costmap she steers by, and the planner's house map as a fence when she is sure of it
+        self.explore_pub = self.create_publisher(Twist, 'cmd_vel_nav_raw', 10)
+        self.local_costmap_cli = self.create_client(GetCostmap, '/local_costmap/get_costmap')
+        self.house_cli = self.create_client(GetCostmap, '/global_costmap/get_static_layer')
+        self.where = None                # where_am_i's verdict (dict)
+        self.create_subscription(String, 'where_am_i/state', self._on_where, latched)
         # the rescue's helpers (route_run): back out along her track, ask the model upstairs, speak
         self.retrace_cli = self.create_client(Trigger, '/nav_helper/retrace')
         self.ask_cli = self.create_client(Trigger, '/nav_helper/ask')
@@ -144,10 +154,35 @@ class Mission(QuietNode):
         self.cancel_all_timer = self.create_timer(2.0, self._cancel_leftovers)
         self.cmds = []                   # (throttle, steer) the driver got since the last tick
         self.create_timer(0.25, self._tick)
-        self.get_logger().info('mission controller: goal / route / cancel / resume on /mission/command; the safety gate is obeyed')
+        self.get_logger().info('mission controller: goal / route / explore / cancel / resume on /mission/command; the safety gate is obeyed')
 
     # ------------------------------------------------------------- services --
-    # what a route run (route_run.RouteRun) asks of the node
+    # what a route run (route_run.RouteRun) or an explore (explore.ExploreRun) asks of the node
+
+    def _on_where(self, m):
+        try:
+            self.where = json.loads(m.data)
+        except ValueError:
+            self.where = None
+
+    def placed(self):
+        """Is she sure where she is on the house map (where_am_i)?"""
+        return (self.where or {}).get('state') == 'placed'
+
+    def costmap_request(self):
+        return GetCostmap.Request()
+
+    def odom_pose(self):
+        """Where she is in the odometry frame (the local costmap's), or None."""
+        if self.tf_buf is None:
+            return None
+        try:
+            if not self.tf_buf.can_transform('odom', 'base_link', rclpy.time.Time()):
+                return None
+            t = self.tf_buf.lookup_transform('odom', 'base_link', rclpy.time.Time())
+        except tf2_ros.TransformException:
+            return None
+        return (t.transform.translation.x, t.transform.translation.y, yaw(t.transform.rotation))
 
     def tf_on(self):
         if self.tf_buf is None:
@@ -320,7 +355,7 @@ class Mission(QuietNode):
             self._cancel('cancelled on request')
         elif do == 'resume':
             self._resume('on request')
-        elif do in ('goal', 'route'):
+        elif do in ('goal', 'route', 'explore'):
             self.held = None
             if self.active is not None:
                 self.queued = cmd                    # starts when the cancel is confirmed (one goal in play at a time)
@@ -345,6 +380,16 @@ class Mission(QuietNode):
         permit, why = self.permitted()
         if not permit:
             self._finish(mission, 'REFUSED', f'the safety gate does not permit: {why}')
+            return
+        if cmd['do'] == 'explore':
+            if not self.local_costmap_cli.service_is_ready():
+                self._finish(mission, 'REFUSED', 'Nav2 is not there (no local costmap)')
+                return
+            mission['run'] = ExploreRun(self, float(cmd.get('seconds', 180.0)), lambda line: self.say(mission, line),
+                                        speed=float(cmd.get('speed', 0.30)), leash=cmd.get('leash_m'))
+            mission['phase'] = 'starting'
+            self.active = mission
+            mission['run'].start()
             return
         if cmd['do'] == 'route':
             if not self.through.server_is_ready():

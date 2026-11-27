@@ -118,3 +118,61 @@ def test_a_cancelled_goal_reports_why():
     fut2 = SimpleNamespace(result=lambda: SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED))
     mission.Mission._on_result(fake, m, fut2)
     assert finished[-1] == ('SUCCEEDED', ''), 'a success carries no cancel reason'
+
+
+# ---- explore (2026-11-26): no goal, the local costmap decides; the controller's rules hold for it too ----
+
+def test_explore_obeys_the_gate_the_wheel_and_the_cancel():
+    import json
+    import time
+    from types import SimpleNamespace
+    from geometry_msgs.msg import Twist
+    from std_msgs.msg import String
+    pytest = __import__('pytest')
+    pytest.importorskip('rclpy')
+    import rclpy
+    from jetnano_navigation.explore import ExploreRun
+
+    def command(n, **cmd):
+        n._on_command(String(data=json.dumps(dict(cmd, do='explore'))))
+
+    rclpy.init()
+    try:
+        n = mission.Mission()
+        results, sent = [], []
+        n.result_pub.publish = lambda m: results.append(json.loads(m.data))
+        n.explore_pub.publish = lambda m: sent.append((m.linear.x, m.angular.z))
+        command(n, seconds=60)
+        assert results[-1]['outcome'] == 'REFUSED' and 'safety gate' in results[-1]['note']      # the gate has not spoken
+        n._on_gate(String(data='{"permit": true, "state": "ok", "reasons": []}'))
+        command(n, seconds=60)
+        assert results[-1]['outcome'] == 'REFUSED' and 'local costmap' in results[-1]['note']    # Nav2 is not there
+        n.local_costmap_cli = SimpleNamespace(service_is_ready=lambda: True,
+                                              call_async=lambda r: SimpleNamespace(done=lambda: False))
+        command(n, seconds=60, speed=0.2, leash_m=2.0)
+        run = n.active['run']
+        assert isinstance(run, ExploreRun) and n.active['phase'] == 'starting' and run.v_max == 0.2 and run.leash == 2.0
+        run.phase = 'driving'                                 # as if the costmap and her pose had come
+        n._on_gate(String(data='{"permit": false, "state": "stopped", "reasons": ["STOP on the page"]}'))
+        n._tick()
+        assert run.phase == 'held' and n.held['why'] == 'STOP on the page' and sent[-1] == (0.0, 0.0)
+        n._on_gate(String(data='{"permit": true, "state": "ok", "reasons": []}'))
+        n._tick()
+        assert run.phase == 'driving' and n.held is None      # a short hold: she goes on by herself
+        knob = Twist()
+        knob.linear.x = 0.2
+        n._on_person('cmd_vel_web', knob)
+        n._tick()
+        assert n.active is None and results[-1]['outcome'] == 'CANCELED' and 'took the wheel' in results[-1]['line']
+        command(n, seconds=60)
+        run = n.active['run']
+        n._on_command(String(data='{"do": "cancel"}'))
+        n._tick()
+        assert run.done and n.active is None and results[-1]['outcome'] == 'CANCELED'
+        command(n, seconds=0.0)                               # her time is up at once
+        time.sleep(0.01)
+        n._tick()
+        assert results[-1]['outcome'] == 'SUCCEEDED' and n.active is None
+        n.destroy_node()
+    finally:
+        rclpy.shutdown()
