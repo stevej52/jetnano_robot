@@ -38,6 +38,7 @@ setup(
             'battery_home = jetnano_navigation.battery_home:main',
             'mission = jetnano_navigation.mission:main',
             'mission_cmd = jetnano_navigation.mission_cmd:main',
+            'recent_map = jetnano_navigation.recent_map:main',
         ],
     },
 )

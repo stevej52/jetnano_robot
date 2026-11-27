@@ -98,6 +98,20 @@ def generate_launch_description():
         },
         condition=IfCondition(LaunchConfiguration('nvblox')))
 
+    # recent_map:=true: the planner reads the house map with her memory on it (recent_map.py,
+    # 2026-11-26): furniture last seen gone is free, things last seen where the map has floor
+    # are expensive but never forbidden. One more rewrite of the same line, whichever map the
+    # planner read before; off by default until it has been driven on the floor.
+    params_file = ReplaceString(
+        source_file=params_file,
+        replacements={
+            'map_topic: /planner_map                  # PLANNER_MAP':
+            'map_topic: /planner_map_recent           # PLANNER_MAP',
+            'map_topic: /map                          # PLANNER_MAP':
+            'map_topic: /planner_map_recent           # PLANNER_MAP',
+        },
+        condition=IfCondition(LaunchConfiguration('recent_map')))
+
     return LaunchDescription([
         DeclareLaunchArgument(
             'mode', default_value='mapping',
@@ -120,6 +134,11 @@ def generate_launch_description():
         # (2026-09-27): 113-115 -> 93-95 % of a core, 452 -> 317 MB of its own
         # memory, camera frame gaps during Nav2's start and stop 5-6 -> 0-1, the
         # same 599 topic endpoints; active after 32 s instead of 36.
+        DeclareLaunchArgument(
+            'recent_map', default_value='false',
+            description='keep the recent map (what she last saw, over the house map) and have the '
+                        'planner read the house map with it on (recent_map.py)'),
+
         DeclareLaunchArgument(
             'composition', default_value='true',
             description="load Nav2's servers into one container process (nav2_container) "
@@ -153,6 +172,28 @@ def generate_launch_description():
             respawn=True,
             respawn_delay=2.0,
             parameters=[{'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)}],
+        ),
+
+        # The recent map (recent_map.py, 2026-11-26): what she saw last, over the house map, kept in
+        # <map>.recent.npz; the planner's map with it on goes out as /planner_map_recent.
+        Node(
+            package='jetnano_navigation',
+            executable='recent_map',
+            name='recent_map',
+            output='screen',
+            respawn=True,
+            respawn_delay=5.0,
+            parameters=[{
+                'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+                'file': PythonExpression(["'", LaunchConfiguration('map'), "' + '.recent.npz' if '",
+                                          LaunchConfiguration('map'), "' else '~/maps/home.recent.npz'"]),
+                # with the camera's obstacles (nvblox:=true) the planner's map is grid_to_points'
+                'planner_in': PythonExpression(["'/planner_map' if '", LaunchConfiguration('nvblox'),
+                                                "' == 'true' else '/map'"]),
+                'camera_topic': PythonExpression(["'/nvblox_node/map_grid' if '", LaunchConfiguration('nvblox'),
+                                                  "' == 'true' else ''"]),
+            }],
+            condition=IfCondition(LaunchConfiguration('recent_map')),
         ),
 
         # The parking, warm and waiting (nav_park --serve, 2026-10-04): the mission controller hands
